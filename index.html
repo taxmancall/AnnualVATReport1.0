@@ -1318,21 +1318,28 @@ async function runBatchFolder(){
         for(const {fname, fhandle} of pdfFiles){
           const file = await fhandle.getFile();
           const buf = await file.arrayBuffer();
+          // pdf.js가 내부적으로 워커에 ArrayBuffer를 전송(transfer)하면서 원본을 무효화시킬 수 있어,
+          // 같은 buf를 두 파싱 함수에 그대로 재사용하면 두 번째 호출이 빈 버퍼를 받게 된다.
+          // 그래서 매 파싱 시도마다 buf.slice(0)으로 복사본을 새로 만들어 넘긴다.
           // 1) 매출/매입 전자세금계산서 합계표인지 먼저 시도 (내용으로 자동 구분)
           let invResult = null;
-          try{ invResult = await extractInvoiceRows(buf); }catch(e){ invResult = null; }
+          try{ invResult = await extractInvoiceRows(buf.slice(0)); }catch(e){ invResult = null; }
           if(invResult && invResult.kind && invResult.rows && invResult.rows.length>0){
             localInvoiceDocs[invResult.kind] = { fileName:fname, meta:invResult.meta, rows:invResult.rows, error:null };
             continue;
           }
           // 2) 아니면 부가세 신고서로 시도
           try{
-            const {text, page1Items} = await extractPdfText(buf);
-            if(!text || text.trim().length<20) continue;
+            const {text, page1Items} = await extractPdfText(buf.slice(0));
+            if(!text || text.trim().length<20){ batchLogLine(`    · ${fname}: 텍스트를 추출하지 못함(스캔본 가능성)`); continue; }
             const fields = parseVatText(text, page1Items);
             const parseOk = (fields.taxBase!==null && fields.taxBase!==undefined) && (fields.outputTax!==null && fields.outputTax!==undefined);
-            if(parseOk) localPeriods.push({uid:'b'+(++localSeq), fileName:fname, source:'upload', fields, parseOk:true});
-          }catch(e){ /* 신고서도 합계표도 아닌 파일 — 건너뜀 */ }
+            if(parseOk){
+              localPeriods.push({uid:'b'+(++localSeq), fileName:fname, source:'upload', fields, parseOk:true});
+            } else {
+              batchLogLine(`    · ${fname}: 신고서 핵심 항목(과세표준/매출세액) 인식 실패 — 건너뜀`);
+            }
+          }catch(e){ batchLogLine(`    · ${fname}: 처리 중 오류(${e.message||e}) — 건너뜀`); }
         }
 
         if(localPeriods.length<2){
